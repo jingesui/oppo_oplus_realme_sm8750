@@ -379,11 +379,24 @@ jobs:
               echo "已插入 susfs_init()"
             fi
 
+            # --- 步骤 3c：移除 ksu_app_profile_init() 调用 ---
+            # susfs 补丁把 app_profile.c 里的 ksu_app_profile_init() 整个删掉了
+            # （连同 NEED_BACKPORT_COMPAT 分支和头文件声明），
+            # 但上游 init.c 仍在调用它，导致编译报 undeclared function。
+            # 该函数补丁后已无实现，调用点必须一并去掉。
+            if grep -q '^    ksu_app_profile_init();$' "$INIT_FILE"; then
+              sed -i '/^    ksu_app_profile_init();$/d' "$INIT_FILE"
+              echo "已移除 ksu_app_profile_init() 调用（补丁已删除其实现）"
+            else
+              echo "init.c 无 ksu_app_profile_init() 调用，跳过"
+            fi
+
             # --- 步骤 4：校验 ---
             fail=0
             grep -q 'susfs_init();' "$INIT_FILE" || { echo "::error::init.c 缺少 susfs_init()"; fail=1; }
             grep -q 'linux/susfs.h' "$INIT_FILE" || { echo "::error::init.c 缺少 susfs 头文件"; fail=1; }
             grep -q 'bool ksu_selinux_hide_running' "$SHIM_FILE" || { echo "::error::selinux_hide.c 不是 susfs 实现"; fail=1; }
+            ! grep -q 'ksu_app_profile_init' "$INIT_FILE" || { echo "::error::init.c 仍调用已删除的 ksu_app_profile_init()"; fail=1; }
             [ "$fail" -eq 0 ] || exit 1
             echo "=== 适配校验通过 ==="
             echo "init.c susfs_init: $(grep -c 'susfs_init();' "$INIT_FILE") 处"
@@ -875,14 +888,3 @@ jobs:
           ### 📱 欧加真 ${{ env.KSU_TYPENAME }} SM8750 通用内核 | 构建信息
           - 内核版本号: ${{ env.FULL_VERSION }}
           - 编译时间: ${{ env.TIME_FORM }}
-          - 机型：欧加真骁龙8Elite通用 ${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }} 内核（基于一加13 ${{ env.KERNEL_VERSION }}.${{ env.SUB_VERSION }} 版官方OKI源码）
-          - KSU分支：${{ env.KSU_TYPENAME }}
-          - susfs支持：${{ github.event.inputs.susfs_enable }}
-          - KPM支持 ：${{ github.event.inputs.kpm_enable }}
-          - LZ4支持：${{ github.event.inputs.lz4_enable }}
-          - LZ4KD支持：${{ github.event.inputs.lz4kd_enable }}
-          - 网络功能增强：${{ github.event.inputs.better_net }}
-          - BBR/Brutal 等拥塞控制算法支持：${{ github.event.inputs.bbr_enable }}
-          - Droidspaces 容器支持：${{ github.event.inputs.droidspaces_enable }}
-          - ADIOS IO调度器支持：${{ github.event.inputs.adios_enable }}
-          - Re-Kernel支持：${{ github.event.inputs.rekernel_enable }}
