@@ -351,7 +351,13 @@ jobs:
             # --- 步骤 2：应用补丁，跳过 init.c ---
             cp ./susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./KernelSU/
             cd ./KernelSU
-            if ! patch -p1 -F 3 --exclude="$INIT_FILE" < 10_enable_susfs_for_ksu.patch; then
+            # GNU patch 没有 --exclude 参数，先用 awk 把 init.c 那一整段 diff 剔掉
+            awk -v skipfile="$INIT_FILE" '
+              /^diff --git / { skip = (index($0, skipfile) > 0) }
+              !skip { print }
+            ' 10_enable_susfs_for_ksu.patch > 10_enable_noinit.patch
+            echo "补丁段数：$(grep -c '^diff --git' 10_enable_susfs_for_ksu.patch) -> $(grep -c '^diff --git' 10_enable_noinit.patch)"
+            if ! patch -p1 -F 3 < 10_enable_noinit.patch; then
               echo "::error::susfs 补丁应用失败，上游可能又改动了其它文件"
               exit 1
             fi
@@ -880,7 +886,3 @@ jobs:
           - Droidspaces 容器支持：${{ github.event.inputs.droidspaces_enable }}
           - ADIOS IO调度器支持：${{ github.event.inputs.adios_enable }}
           - Re-Kernel支持：${{ github.event.inputs.rekernel_enable }}
-          - 内核级基带保护支持：${{ github.event.inputs.baseband_guard }}
-          - BakaSU管理器下载：[BakaSU_CI](https://github.com/cctv18/BakaSU_CI/releases)
-          - SukiSU Ultra管理器下载：[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
-          - KernelSU Next管理器下载：[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases)
