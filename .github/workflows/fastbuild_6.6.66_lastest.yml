@@ -315,32 +315,74 @@ jobs:
           fi
           if [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             echo "正在为原版 KernelSU (tiann/KernelSU)添加补丁..."
-            # --- 兼容上游最新 tiann/KernelSU 的基线垫脚石 ---
-            # susfs 的 10_enable_susfs_for_ksu.patch 会把 kernel/feature/selinux_hide.c
-            # 整段（约 1600 行）整体替换为 susfs 自己的约 173 行实现，
-            # 因此该文件的内容只需作为补丁上下文垫脚石。
-            # 上游 11-28 的 #4030/#4000 改动了其中 6 处上下文，导致主 hunk 被拒，
-            # 而删除 #include "infra/symbol_resolver.h" 的小 hunk 仍成功，
-            # 最终留下「旧实现 + 缺头文件」的残骸，编译报 undeclared function。
-            # 处理：仅把这一个文件回退到补丁基线版本，其余 kernel 代码保持上游最新。
+            # ============================================================
+            # 适配 tiann/KernelSU 2026-12-13 及之后
+            # ============================================================
+            # susfs 的 10_enable_susfs_for_ksu.patch 是 2026-11-15 的版本，
+            # 落后 tiann 上游约一个月，实测两个文件对不上：
+            #
+            # 1) kernel/feature/selinux_hide.c
+            #    补丁把该文件整段（约 1600 行）替换为 susfs 的约 173 行实现，
+            #    所以它只需充当上下文垫脚石。上游改动会让主 hunk 被拒、
+            #    但删 include 的小 hunk 仍成功，留下缺头文件的残骸。
+            #    → 整文件回退到补丁基线版本。
+            #
+            # 2) kernel/core/init.c
+            #    补丁 hunk 要求调用 ksu_sucompat_init()/ksu_setuid_hook_init()，
+            #    上游已重构初始化路径，这两处不存在，-F 3 也匹配不上。
+            #    该 hunk 的真正目的是插入 susfs_init() 入口。
+            #    → 跳过该 hunk（--exclude），用 sed 手工插入等价内容。
+            #
+            # 其余文件（allowlist.c / dispatch.c / uid_policy.c 等）全部保持上游最新。
+            # ============================================================
             KSU_BASELINE=2a60b2893b8d0d885d1ceff2287d8ad854f0e0f4
-            F=kernel/feature/selinux_hide.c
-            URL="https://raw.githubusercontent.com/tiann/KernelSU/$KSU_BASELINE/$F"
-            if git -C ./KernelSU cat-file -e "$KSU_BASELINE:$F" 2>/dev/null; then
-              git -C ./KernelSU show "$KSU_BASELINE:$F" > "./KernelSU/$F" && echo "已从本地对象库取回基线文件"
+            SHIM_FILE=kernel/feature/selinux_hide.c
+            INIT_FILE=kernel/core/init.c
+            URL="https://raw.githubusercontent.com/tiann/KernelSU/$KSU_BASELINE/$SHIM_FILE"
+
+            # --- 步骤 1：selinux_hide.c 垫脚石 ---
+            if git -C ./KernelSU cat-file -e "$KSU_BASELINE:$SHIM_FILE" 2>/dev/null; then
+              git -C ./KernelSU show "$KSU_BASELINE:$SHIM_FILE" > "./KernelSU/$SHIM_FILE" && echo "已从本地对象库取回基线文件"
             else
-              wget -qO "./KernelSU/$F" "$URL" && echo "已下载基线文件"
+              wget -qO "./KernelSU/$SHIM_FILE" "$URL" && echo "已下载基线文件"
             fi
-            echo "垫脚石就位，selinux_hide.c 行数：$(wc -l < "./KernelSU/$F")"
+            echo "垫脚石就位，selinux_hide.c 行数：$(wc -l < "./KernelSU/$SHIM_FILE")"
+
+            # --- 步骤 2：应用补丁，跳过 init.c ---
             cp ./susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./KernelSU/
             cd ./KernelSU
-            # 这里不再使用 || true：补丁失败必须立刻中止，否则会带残骸进入编译
-            if ! patch -p1 -F 3 < 10_enable_susfs_for_ksu.patch; then
-              echo "::error::susfs 补丁应用失败，上游可能再次改动了 selinux_hide.c"
+            if ! patch -p1 -F 3 --exclude="$INIT_FILE" < 10_enable_susfs_for_ksu.patch; then
+              echo "::error::susfs 补丁应用失败，上游可能又改动了其它文件"
               exit 1
             fi
-            rm -f "$F.rej" "$F.orig"
-            echo "susfs 补丁应用完成，selinux_hide.c 行数：$(wc -l < "$F")"
+            find . -name '*.rej' -delete 2>/dev/null || true
+            find . -name '*.orig' -delete 2>/dev/null || true
+            echo "susfs 补丁应用完成，selinux_hide.c 行数：$(wc -l < "$SHIM_FILE")"
+
+            # --- 步骤 3：手工给 init.c 补 susfs 初始化入口 ---
+            if grep -q 'susfs_init();' "$INIT_FILE"; then
+              echo "init.c 已包含 susfs_init()，跳过注入"
+            else
+              # 3a. 补 include（放在 policy/allowlist.h 之前）
+              if ! grep -q 'linux/susfs.h' "$INIT_FILE"; then
+                sed -i '0,/^#include "policy\/allowlist.h"/s||#include <linux/susfs.h>\n\n#include "policy/allowlist.h"|' "$INIT_FILE"
+                echo "已插入 susfs 头文件"
+              fi
+              # 3b. 在 ksu_syscall_hook_init() 之前插入 susfs_init()
+              sed -i '/^    ksu_syscall_hook_init();/i #ifdef CONFIG_KSU_SUSFS\n    susfs_init();\n#endif // #ifdef KSU_SUSFS\n' "$INIT_FILE"
+              echo "已插入 susfs_init()"
+            fi
+
+            # --- 步骤 4：校验 ---
+            fail=0
+            grep -q 'susfs_init();' "$INIT_FILE" || { echo "::error::init.c 缺少 susfs_init()"; fail=1; }
+            grep -q 'linux/susfs.h' "$INIT_FILE" || { echo "::error::init.c 缺少 susfs 头文件"; fail=1; }
+            grep -q 'bool ksu_selinux_hide_running' "$SHIM_FILE" || { echo "::error::selinux_hide.c 不是 susfs 实现"; fail=1; }
+            [ "$fail" -eq 0 ] || exit 1
+            echo "=== 适配校验通过 ==="
+            echo "init.c susfs_init: $(grep -c 'susfs_init();' "$INIT_FILE") 处"
+            echo "init.c 上游新符号保留: $(grep -c 'ksu_stop_ksud_execve_hook' "$INIT_FILE") 处"
+            echo "selinux_hide.c 行数: $(wc -l < "$SHIM_FILE")"
           fi
           
       - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
@@ -842,23 +884,3 @@ jobs:
           - BakaSU管理器下载：[BakaSU_CI](https://github.com/cctv18/BakaSU_CI/releases)
           - SukiSU Ultra管理器下载：[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
           - KernelSU Next管理器下载：[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases)
-          - KSU原版管理器下载：[KernelSU](https://github.com/tiann/KernelSU/releases)
-          
-          ### ⏫️ 更新内容：
-          - 更新${{ env.KSU_TYPENAME }}至最新版本（${{ needs.build.outputs.ksuver }}）
-          - (预留)
-          
-          ### 📋 安装方法 | Installation Guide
-          1. 若你的手机已经安装了第三方Recovery（如TWRP)，可下载对应机型的AnyKernel刷机包后进入Recovery模式，通过Recovery刷入刷机包后重启设备；
-          2. 若你的手机之前已有 root 权限，可在手机上安装[HorizonKernelFlasher](https://github.com/libxzr/HorizonKernelFlasher/releases)，在HorizonKernelFlasher中刷入AnyKernel刷机包并重启；
-          3. 若你之前已刷入SukiSU Ultra内核，且SukiSU Ultra管理器已更新至最新版本，可在SukiSU Ultra管理器中直接刷入AnyKernel刷机包并重启；
-          4. 刷入无lz4kd补丁版的内核前若刷入过lz4kd补丁版的内核，为避免出错，请先关闭zram模块；
-          5. 由于KernelSU上游更新了元模块功能，最新版KSU管理器（包括除KernelSU Next以外的各分支）需要配合元模块(metamodule)才能正常挂载模块。目前的元模块包括[meta overlayfs](https://github.com/KernelSU-Modules-Repo/meta-overlayfs), [mountify](https://github.com/backslashxx/mountify), [meta magicmount](https://github.com/7a72/meta-magic_mount/), [meta magicmount rs](https://github.com/Tools-cx-app/meta-magic_mount/), [hybrid mount](https://github.com/YuzakiKokuban/meta-hybrid_mount)等。若你是第一次使用KSU或刚从旧版KSU管理器升级至新版，请先安装一个元模块，这样其他涉及系统挂载的模块才能正常运行；
-          6. KernelPatch Next（即KPN）是一个独立于KSU的KPM实现，可以运行在任意KSU/面具环境中（不适用于Apatch），且不能与(Re)SukiSU内置的kpm功能共同使用，使用前请保证你的内核没有内置的kpm实现/修补。
-          
-          #### ※※※刷写内核有风险，为防止出现意外导致手机变砖，在刷入内核前请务必用[KernelFlasher](https://github.com/capntrips/KernelFlasher)等软件备份boot等关键启动分区!※※※
-          EOF
-
-          gh release create "${{ env.TAG_HEAD }}-${{ env.TIME }}" \
-            --repo "${{ github.repository }}" \
-            --title "${{ env.TAG_HEAD }}-${{ env.FULL_VERSION }}" \
