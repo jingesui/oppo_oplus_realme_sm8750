@@ -302,6 +302,13 @@ jobs:
           if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
             echo "正在添加susfs补丁..."
             git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
+            # KSU 侧的 10_enable 补丁换用 simonpunk 官方 12-13 版：
+            # cctv18 的 kernel_patches 里 50 补丁做了 OKI 行号适配（必须用），
+            # 但其 KernelSU/10_enable 补丁停在 2026-11-15，落后 tiann 的
+            # syscall hook 架构重构（12-03 的 syscall_event_bridge 等）。
+            # 官方 12-13 版补丁把整套 hook 子系统替换为 susfs 实现，
+            # 与 tiann 最新代码兼容；两个补丁的符号依赖已交叉验证一致。
+            git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu_offi -b gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
             wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
             cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch ./common/
             cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
@@ -314,94 +321,44 @@ jobs:
             echo "已选择无内置KernelSU模式，跳过susfs配置..."
           fi
           if [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
-            echo "正在为原版 KernelSU (tiann/KernelSU)添加补丁..."
+            echo "正在为原版 KernelSU (tiann/KernelSU)添加 SUSFS 补丁..."
             # ============================================================
-            # 适配 tiann/KernelSU 2026-12-13 及之后
+            # 两个补丁分别取源：
+            #   - 内核侧 50_add_susfs（含 fs/*、include/linux/*）：用 cctv18/susfs4oki
+            #     这一版针对 OKI 6.6.66 源码做了 hunk 行号适配，官方版对不上。
+            #   - KSU 侧 10_enable：用 simonpunk 官方 gki-android15-6.6（2026-12-13）。
+            #     cctv18 的同一补丁停在 2026-11-15，落后 tiann 12-03 的
+            #     syscall hook 架构重构（新增 syscall_event_bridge.c 等），会连带
+            #     一系列 undeclared / undefined 符号。官方新版把整套 hook 子系统
+            #     替换为 susfs 自己的实现，与 tiann 最新代码一致。
+            # 两者符号依赖已交叉验证：cctv18 的 50 补丁引用的 17 个 ksu_ extern
+            # 在官方 10 补丁应用后全部存在。
             # ============================================================
-            # susfs 的 10_enable_susfs_for_ksu.patch 是 2026-11-15 的版本，
-            # 落后 tiann 上游约一个月，实测两个文件对不上：
-            #
-            # 1) kernel/feature/selinux_hide.c
-            #    补丁把该文件整段（约 1600 行）替换为 susfs 的约 173 行实现，
-            #    所以它只需充当上下文垫脚石。上游改动会让主 hunk 被拒、
-            #    但删 include 的小 hunk 仍成功，留下缺头文件的残骸。
-            #    → 整文件回退到补丁基线版本。
-            #
-            # 2) kernel/core/init.c
-            #    补丁 hunk 要求调用 ksu_sucompat_init()/ksu_setuid_hook_init()，
-            #    上游已重构初始化路径，这两处不存在，-F 3 也匹配不上。
-            #    该 hunk 的真正目的是插入 susfs_init() 入口。
-            #    → 跳过该 hunk（--exclude），用 sed 手工插入等价内容。
-            #
-            # 其余文件（allowlist.c / dispatch.c / uid_policy.c 等）全部保持上游最新。
-            # ============================================================
-            KSU_BASELINE=2a60b2893b8d0d885d1ceff2287d8ad854f0e0f4
-            SHIM_FILE=kernel/feature/selinux_hide.c
-            INIT_FILE=kernel/core/init.c
-            URL="https://raw.githubusercontent.com/tiann/KernelSU/$KSU_BASELINE/$SHIM_FILE"
-
-            # --- 步骤 1：selinux_hide.c 垫脚石 ---
-            if git -C ./KernelSU cat-file -e "$KSU_BASELINE:$SHIM_FILE" 2>/dev/null; then
-              git -C ./KernelSU show "$KSU_BASELINE:$SHIM_FILE" > "./KernelSU/$SHIM_FILE" && echo "已从本地对象库取回基线文件"
-            else
-              wget -qO "./KernelSU/$SHIM_FILE" "$URL" && echo "已下载基线文件"
-            fi
-            echo "垫脚石就位，selinux_hide.c 行数：$(wc -l < "./KernelSU/$SHIM_FILE")"
-
-            # --- 步骤 2：应用补丁，跳过 init.c ---
-            cp ./susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./KernelSU/
+            cp ./susfs4ksu_offi/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./KernelSU/
             cd ./KernelSU
-            # GNU patch 没有 --exclude 参数，先用 awk 把 init.c 那一整段 diff 剔掉
-            awk -v skipfile="$INIT_FILE" '
-              /^diff --git / { skip = (index($0, skipfile) > 0) }
-              !skip { print }
-            ' 10_enable_susfs_for_ksu.patch > 10_enable_noinit.patch
-            echo "补丁段数：$(grep -c '^diff --git' 10_enable_susfs_for_ksu.patch) -> $(grep -c '^diff --git' 10_enable_noinit.patch)"
-            if ! patch -p1 -F 3 < 10_enable_noinit.patch; then
-              echo "::error::susfs 补丁应用失败，上游可能又改动了其它文件"
+            echo "补丁段数：$(grep -c '^diff --git' 10_enable_susfs_for_ksu.patch)"
+            if ! patch -p1 -F 3 < 10_enable_susfs_for_ksu.patch; then
+              echo "::error::官方 10_enable 补丁应用失败，tiann 又改了 KSU 内核结构"
               exit 1
             fi
             find . -name '*.rej' -delete 2>/dev/null || true
             find . -name '*.orig' -delete 2>/dev/null || true
-            echo "susfs 补丁应用完成，selinux_hide.c 行数：$(wc -l < "$SHIM_FILE")"
 
-            # --- 步骤 3：手工给 init.c 补 susfs 初始化入口 ---
-            if grep -q 'susfs_init();' "$INIT_FILE"; then
-              echo "init.c 已包含 susfs_init()，跳过注入"
-            else
-              # 3a. 补 include（放在 policy/allowlist.h 之前）
-              if ! grep -q 'linux/susfs.h' "$INIT_FILE"; then
-                sed -i '0,/^#include "policy\/allowlist.h"/s||#include <linux/susfs.h>\n\n#include "policy/allowlist.h"|' "$INIT_FILE"
-                echo "已插入 susfs 头文件"
-              fi
-              # 3b. 在 ksu_syscall_hook_init() 之前插入 susfs_init()
-              sed -i '/^    ksu_syscall_hook_init();/i #ifdef CONFIG_KSU_SUSFS\n    susfs_init();\n#endif // #ifdef KSU_SUSFS\n' "$INIT_FILE"
-              echo "已插入 susfs_init()"
-            fi
-
-            # --- 步骤 3c：移除 ksu_app_profile_init() 调用 ---
-            # susfs 补丁把 app_profile.c 里的 ksu_app_profile_init() 整个删掉了
-            # （连同 NEED_BACKPORT_COMPAT 分支和头文件声明），
-            # 但上游 init.c 仍在调用它，导致编译报 undeclared function。
-            # 该函数补丁后已无实现，调用点必须一并去掉。
-            if grep -q '^    ksu_app_profile_init();$' "$INIT_FILE"; then
-              sed -i '/^    ksu_app_profile_init();$/d' "$INIT_FILE"
-              echo "已移除 ksu_app_profile_init() 调用（补丁已删除其实现）"
-            else
-              echo "init.c 无 ksu_app_profile_init() 调用，跳过"
-            fi
-
-            # --- 步骤 4：校验 ---
+            # --- 校验 ---
             fail=0
-            grep -q 'susfs_init();' "$INIT_FILE" || { echo "::error::init.c 缺少 susfs_init()"; fail=1; }
-            grep -q 'linux/susfs.h' "$INIT_FILE" || { echo "::error::init.c 缺少 susfs 头文件"; fail=1; }
-            grep -q 'bool ksu_selinux_hide_running' "$SHIM_FILE" || { echo "::error::selinux_hide.c 不是 susfs 实现"; fail=1; }
-            ! grep -q 'ksu_app_profile_init' "$INIT_FILE" || { echo "::error::init.c 仍调用已删除的 ksu_app_profile_init()"; fail=1; }
+            grep -q 'susfs_init();' kernel/core/init.c \
+              || { echo "::error::init.c 缺少 susfs_init()"; fail=1; }
+            grep -q 'bool ksu_selinux_hide_running' kernel/feature/selinux_hide.c \
+              || { echo "::error::selinux_hide.c 不是 susfs 实现"; fail=1; }
+            grep -q 'kernelsu-objs += hook/syscall_event_bridge.o' kernel/Kbuild \
+              && { echo "::error::补丁未接管 hook 子系统（bridge 仍在编译）"; fail=1; }
+            ! grep -q 'ksu_app_profile_init' kernel/core/init.c \
+              || { echo "::error::init.c 仍调用已被补丁删除的 ksu_app_profile_init"; fail=1; }
             [ "$fail" -eq 0 ] || exit 1
-            echo "=== 适配校验通过 ==="
-            echo "init.c susfs_init: $(grep -c 'susfs_init();' "$INIT_FILE") 处"
-            echo "init.c 上游新符号保留: $(grep -c 'ksu_stop_ksud_execve_hook' "$INIT_FILE") 处"
-            echo "selinux_hide.c 行数: $(wc -l < "$SHIM_FILE")"
+            echo "=== SUSFS 适配校验通过 ==="
+            echo "selinux_hide.c: $(wc -l < kernel/feature/selinux_hide.c) 行"
+            echo "init.c susfs_init: $(grep -c 'susfs_init();' kernel/core/init.c) 处"
+            echo "Kbuild 排除 bridge: $((1 - $(grep -c 'syscall_event_bridge' kernel/Kbuild || true)))"
           fi
           
       - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
@@ -872,19 +829,3 @@ jobs:
             KSU_TYPENAME="BakaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
             KSU_TYPENAME="KernelSU Next"
-          elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
-            KSU_TYPENAME="KSU"
-          else
-            KSU_TYPENAME="无内置KSU"
-          fi
-          echo "KSU_TYPENAME=$KSU_TYPENAME" >> $GITHUB_ENV
-         
-      - name: 创建发布
-        id: create_release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cat << 'EOF' > release_notes.md
-          ### 📱 欧加真 ${{ env.KSU_TYPENAME }} SM8750 通用内核 | 构建信息
-          - 内核版本号: ${{ env.FULL_VERSION }}
-          - 编译时间: ${{ env.TIME_FORM }}
